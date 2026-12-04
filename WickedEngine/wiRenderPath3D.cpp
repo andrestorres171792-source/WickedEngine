@@ -568,7 +568,7 @@ namespace wi
 			desc.format = Format::R16_UNORM;
 			desc.width = internalResolution.x;
 			desc.height = internalResolution.y;
-			desc.mip_levels = GetMipCount(desc.width, desc.height, 1, 4);
+			desc.mip_levels = GetMipCount(desc.width, desc.height);
 			desc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
 			device->CreateTexture(&desc, nullptr, &reprojectedDepth);
 			device->SetName(&reprojectedDepth, "renderpath3D.reprojectedDepth");

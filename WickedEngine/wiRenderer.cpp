@@ -19235,7 +19235,6 @@ void ComputeReprojectedDepthPyramid(
 
 	device->BindComputeShader(&shaders[CSTYPE_DEPTH_REPROJECT], cmd);
 
-	const TextureDesc& input_desc = input_depth.GetDesc();
 	const TextureDesc& output_desc = output_depth_pyramid.GetDesc();
 
 	PostProcess postprocess = {};
@@ -19257,72 +19256,38 @@ void ComputeReprojectedDepthPyramid(
 
 	device->BindResource(&input_depth, 0, cmd);
 	device->BindResource(&input_velocity, 1, cmd);
-
 	device->BindUAVs(unbind, 0, arraysize(unbind), cmd);
-
 	device->BindUAV(&output_depth_pyramid, 0, cmd, 0);
 	PushBarrier(GPUBarrier::Image(&output_depth_pyramid, ResourceState::UNORDERED_ACCESS, output_depth_pyramid.desc.layout, 0));
 
-	if (output_desc.mip_levels > 1)
-	{
-		device->BindUAV(&output_depth_pyramid, 1, cmd, 1);
-		PushBarrier(GPUBarrier::Image(&output_depth_pyramid, ResourceState::UNORDERED_ACCESS, output_depth_pyramid.desc.layout, 1));
-	}
-
 	device->Dispatch(
-		(postprocess.resolution.x + 7 - 1) / 8,
-		(postprocess.resolution.y + 7 - 1) / 8,
+		(postprocess.resolution.x + 7) / 8,
+		(postprocess.resolution.y + 7) / 8,
 		1,
 		cmd
 	);
-
 	FlushBarriers(cmd);
 
+	// Each mip uses the complete normalized source footprint.
 	device->BindComputeShader(&shaders[CSTYPE_DEPTH_PYRAMID], cmd);
-
-	uint bottom = 2;
-	while (output_desc.mip_levels > bottom)
+	for (uint32_t bottom = 1; bottom < output_desc.mip_levels; ++bottom)
 	{
 		device->BindUAVs(unbind, 0, arraysize(unbind), cmd);
 		postprocess.resolution.x = std::max(1u, output_desc.width >> bottom);
 		postprocess.resolution.y = std::max(1u, output_desc.height >> bottom);
-		postprocess.resolution_rcp.x = 1.0f / postprocess.resolution.x;
-		postprocess.resolution_rcp.y = 1.0f / postprocess.resolution.y;
 		device->PushConstants(&postprocess, sizeof(postprocess), cmd);
 
 		device->BindResource(&output_depth_pyramid, 0, cmd, bottom - 1);
-
 		device->BindUAV(&output_depth_pyramid, 0, cmd, bottom);
 		PushBarrier(GPUBarrier::Image(&output_depth_pyramid, ResourceState::UNORDERED_ACCESS, output_depth_pyramid.desc.layout, bottom));
 
-		if (output_desc.mip_levels > (bottom + 1))
-		{
-			device->BindUAV(&output_depth_pyramid, 1, cmd, bottom + 1);
-			PushBarrier(GPUBarrier::Image(&output_depth_pyramid, ResourceState::UNORDERED_ACCESS, output_depth_pyramid.desc.layout, bottom + 1));
-
-			if (output_desc.mip_levels > (bottom + 2))
-			{
-				device->BindUAV(&output_depth_pyramid, 2, cmd, bottom + 2);
-				PushBarrier(GPUBarrier::Image(&output_depth_pyramid, ResourceState::UNORDERED_ACCESS, output_depth_pyramid.desc.layout, bottom + 2));
-
-				if (output_desc.mip_levels > (bottom + 3))
-				{
-					device->BindUAV(&output_depth_pyramid, 3, cmd, bottom + 3);
-					PushBarrier(GPUBarrier::Image(&output_depth_pyramid, ResourceState::UNORDERED_ACCESS, output_depth_pyramid.desc.layout, bottom + 3));
-				}
-			}
-		}
-
 		device->Dispatch(
-			(postprocess.resolution.x + 7 - 1) / 8,
-			(postprocess.resolution.y + 7 - 1) / 8,
+			(postprocess.resolution.x + 7) / 8,
+			(postprocess.resolution.y + 7) / 8,
 			1,
 			cmd
 		);
-
 		FlushBarriers(cmd);
-
-		bottom += 4;
 	}
 
 	device->EventEnd(cmd);

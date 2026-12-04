@@ -166,13 +166,19 @@ void main(uint3 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
 				float2 corner_2_uv = clipspace_to_uv(corner_2_clip.xy / corner_2_clip.w);
 				float2 corner_3_uv = clipspace_to_uv(corner_3_clip.xy / corner_3_clip.w);
 
-				float sphere_width_uv = length(corner_0_uv - corner_1_uv);
+				float2 bounds_min_uv = min(min(corner_0_uv, corner_1_uv), min(corner_2_uv, corner_3_uv));
+				float2 bounds_max_uv = max(max(corner_0_uv, corner_1_uv), max(corner_2_uv, corner_3_uv));
+				float2 projected_extent_px = (bounds_max_uv - bounds_min_uv) * camera.internal_resolution;
+				float2 depth_uv_0 = bounds_min_uv;
+				float2 depth_uv_1 = float2(bounds_max_uv.x, bounds_min_uv.y);
+				float2 depth_uv_2 = float2(bounds_min_uv.x, bounds_max_uv.y);
+				float2 depth_uv_3 = bounds_max_uv;
 
 				float3 sphere_center_view = mul(camera.previous_view, float4(bounds.sphere.center, 1)).xyz;
 				float3 pv = sphere_center_view - normalize(sphere_center_view) * bounds.sphere.radius;
 				float4 closest_sphere_point = mul(camera.previous_projection, float4(pv, 1));
 
-				float w = sphere_width_uv * max(camera.internal_resolution.x, camera.internal_resolution.y);
+				float w = max(projected_extent_px.x, projected_extent_px.y);
 
 #ifdef ZERO_AREA_CULLING
 				if (w < 1)
@@ -182,17 +188,22 @@ void main(uint3 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
 #ifdef OCCLUSION_CULLING
 				if (visible && closest_sphere_point.w > 0)
 				{
-					float lod = ceil(log2(w));
-					float4 depths = float4(
-						reprojected_depth.SampleLevel(sampler_point_clamp, corner_0_uv, lod).r,
-						reprojected_depth.SampleLevel(sampler_point_clamp, corner_1_uv, lod).r,
-						reprojected_depth.SampleLevel(sampler_point_clamp, corner_2_uv, lod).r,
-						reprojected_depth.SampleLevel(sampler_point_clamp, corner_3_uv, lod).r
-					);
-					float min_depth = min(depths.x, min(depths.y, min(depths.z, depths.w)));
-					float sphere_depth = closest_sphere_point.z / closest_sphere_point.w;
-					if (sphere_depth < min_depth - 0.01) // little safety bias
-						visible = false;
+					uint mip_width, mip_height, mip_levels;
+					reprojected_depth.GetDimensions(0, mip_width, mip_height, mip_levels);
+					if (mip_width > 0 && mip_height > 0 && mip_levels > 0)
+					{
+						float lod = min(ceil(log2(max(1.0, w))), float(mip_levels - 1));
+						float4 depths = float4(
+							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_0, lod).r,
+							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_1, lod).r,
+							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_2, lod).r,
+							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_3, lod).r
+						);
+						float min_depth = min(depths.x, min(depths.y, min(depths.z, depths.w)));
+						float sphere_depth = closest_sphere_point.z / closest_sphere_point.w;
+						if (sphere_depth < min_depth - 0.01)
+							visible = false;
+					}
 				}
 #endif // OCCLUSION_CULLING
 			}

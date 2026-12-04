@@ -1,61 +1,60 @@
-#include "globals.hlsli"
-#include "ShaderInterop_Postprocess.h"
+/* ARQOS GH5086 adaptation of Wicked Engine (MIT), base pin 247fd4281802bb5cefa7c704b91e467e0a6aa995.
+ * Source: https://github.com/turanszkij/WickedEngine/blob/247fd4281802bb5cefa7c704b91e467e0a6aa995/WickedEngine/shaders/depth_pyramidCS.hlsl
+ * Minimum reduction uses normalized UV-overlap footprints for every destination mip.
+ */
+#ifndef GH5086_MODE
+#define GH5086_MODE 0
+#endif
 
-PUSHCONSTANT(push, PostProcess);
 Texture2D<float> input_depth : register(t0);
-
 RWTexture2D<unorm float> output_mip0 : register(u0);
-RWTexture2D<unorm float> output_mip1 : register(u1);
-RWTexture2D<unorm float> output_mip2 : register(u2);
-RWTexture2D<unorm float> output_mip3 : register(u3);
 
-groupshared float shared_depths[8][8];
-
-[numthreads(64, 1, 1)]
-void main(uint2 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
+[numthreads(8, 8, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
-	const uint2 GTid = remap_lane_8x8(groupIndex);
-	const uint2 pixel = clamp(Gid.xy * 8 + GTid.xy, uint2(0, 0), push.resolution - 1);
-	float2 uv = (pixel + 0.5) * push.resolution_rcp;
-	
-	float4 depths = input_depth.GatherRed(sampler_linear_clamp, uv, 0);
-	float depth = min(depths.x, min(depths.y, min(depths.z, depths.w)));
-	output_mip0[pixel] = depth;
+    uint srcWidth, srcHeight, dstWidth, dstHeight;
+    input_depth.GetDimensions(srcWidth, srcHeight);
+    output_mip0.GetDimensions(dstWidth, dstHeight);
 
-	float min_x = min(depth, QuadReadAcrossX(depth));
-	depth = min(min_x, QuadReadAcrossY(min_x));
-	
-	shared_depths[GTid.y][GTid.x] = depth;
-	
-	if ((GTid.x % 2 == 0) && (GTid.y % 2 == 0))
-	{
-		output_mip1[pixel >> 1] = depth;
-	}
-	GroupMemoryBarrierWithGroupSync();
+    const uint2 destination = dispatchThreadID.xy;
+    if (destination.x >= dstWidth || destination.y >= dstHeight)
+        return;
 
-	if ((GTid.x % 4 == 0) && (GTid.y % 4 == 0))
-	{
-		float d0 = shared_depths[GTid.y    ][GTid.x    ];
-		float d1 = shared_depths[GTid.y    ][GTid.x + 2];
-		float d2 = shared_depths[GTid.y + 2][GTid.x    ];
-		float d3 = shared_depths[GTid.y + 2][GTid.x + 2];
-		
-		depth = min(min(d0, d1), min(d2, d3));
-		output_mip2[pixel >> 2] = depth;
-		
-		shared_depths[GTid.y][GTid.x] = depth;
-	}
+    const uint2 sourceSize = uint2(srcWidth, srcHeight);
+    const uint2 destinationSize = uint2(dstWidth, dstHeight);
+    uint2 begin;
+    uint2 end;
 
-	GroupMemoryBarrierWithGroupSync();
+#if GH5086_MODE == 1
+    begin = destination * 2;
+    end = min(begin + 2, sourceSize);
+#elif GH5086_MODE == 2
+    begin = destination * 2;
+    end = min(begin + 2, sourceSize);
+    if (destination.x + 1 == dstWidth) end.x = srcWidth;
+    if (destination.y + 1 == dstHeight) end.y = srcHeight;
+#else
+    begin = destination * 2;
+    end = min(begin + 2, sourceSize);
+    if (sourceSize.x != destinationSize.x * 2)
+    {
+        begin.x = destination.x * sourceSize.x / destinationSize.x;
+        const uint numeratorX = (destination.x + 1) * sourceSize.x;
+        end.x = (numeratorX + destinationSize.x - 1) / destinationSize.x;
+    }
+    if (sourceSize.y != destinationSize.y * 2)
+    {
+        begin.y = destination.y * sourceSize.y / destinationSize.y;
+        const uint numeratorY = (destination.y + 1) * sourceSize.y;
+        end.y = (numeratorY + destinationSize.y - 1) / destinationSize.y;
+    }
+#endif
 
-	if (groupIndex == 0)
-	{
-		float d0 = shared_depths[0][0];
-		float d1 = shared_depths[0][4];
-		float d2 = shared_depths[4][0];
-		float d3 = shared_depths[4][4];
-		
-		depth = min(min(d0, d1), min(d2, d3));
-		output_mip3[pixel >> 3] = depth;
-	}
+    float minimumDepth = 1.0;
+    for (uint y = begin.y; y < end.y; ++y)
+    {
+        for (uint x = begin.x; x < end.x; ++x)
+            minimumDepth = min(minimumDepth, input_depth.Load(int3(x, y, 0)));
+    }
+    output_mip0[destination] = minimumDepth;
 }
