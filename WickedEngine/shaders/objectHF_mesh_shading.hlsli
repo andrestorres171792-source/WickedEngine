@@ -145,67 +145,147 @@ void main(uint3 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
 			if (visible && camera.texture_reprojected_depth_index >= 0)
 			{
 				Texture2D reprojected_depth = bindless_textures[descriptor_index(camera.texture_reprojected_depth_index)];
-				float cam_sphere_distance = length(bounds.sphere.center - camera.position);
-				float radius = cam_sphere_distance * tan(asin(bounds.sphere.radius / cam_sphere_distance)); // perspective distortion https://www.nickdarnell.com/hierarchical-z-buffer-occlusion-culling/
-				float3 up_radius = camera.up * radius;
-				float3 right = cross(camera.forward, camera.up);
-				float3 right_radius = right * radius;
+				float3 sphere_center_view = mul(camera.view, float4(bounds.sphere.center, 1)).xyz;
+				float cam_sphere_distance = length(sphere_center_view);
+				bool projection_valid =
+					isfinite(cam_sphere_distance) &&
+					isfinite(bounds.sphere.radius) &&
+					bounds.sphere.radius >= 0 &&
+					cam_sphere_distance > bounds.sphere.radius;
 
-				float3 corner_0_world = bounds.sphere.center + up_radius - right_radius;
-				float3 corner_1_world = bounds.sphere.center + up_radius + right_radius;
-				float3 corner_2_world = bounds.sphere.center - up_radius - right_radius;
-				float3 corner_3_world = bounds.sphere.center - up_radius + right_radius;
-
-				float4 corner_0_clip = mul(camera.previous_view_projection, float4(corner_0_world, 1));
-				float4 corner_1_clip = mul(camera.previous_view_projection, float4(corner_1_world, 1));
-				float4 corner_2_clip = mul(camera.previous_view_projection, float4(corner_2_world, 1));
-				float4 corner_3_clip = mul(camera.previous_view_projection, float4(corner_3_world, 1));
-
-				float2 corner_0_uv = clipspace_to_uv(corner_0_clip.xy / corner_0_clip.w);
-				float2 corner_1_uv = clipspace_to_uv(corner_1_clip.xy / corner_1_clip.w);
-				float2 corner_2_uv = clipspace_to_uv(corner_2_clip.xy / corner_2_clip.w);
-				float2 corner_3_uv = clipspace_to_uv(corner_3_clip.xy / corner_3_clip.w);
-
-				float2 bounds_min_uv = min(min(corner_0_uv, corner_1_uv), min(corner_2_uv, corner_3_uv));
-				float2 bounds_max_uv = max(max(corner_0_uv, corner_1_uv), max(corner_2_uv, corner_3_uv));
-				float2 projected_extent_px = (bounds_max_uv - bounds_min_uv) * camera.internal_resolution;
-				float2 depth_uv_0 = bounds_min_uv;
-				float2 depth_uv_1 = float2(bounds_max_uv.x, bounds_min_uv.y);
-				float2 depth_uv_2 = float2(bounds_min_uv.x, bounds_max_uv.y);
-				float2 depth_uv_3 = bounds_max_uv;
-
-				float3 sphere_center_view = mul(camera.previous_view, float4(bounds.sphere.center, 1)).xyz;
-				float3 pv = sphere_center_view - normalize(sphere_center_view) * bounds.sphere.radius;
-				float4 closest_sphere_point = mul(camera.previous_projection, float4(pv, 1));
-
-				float w = max(projected_extent_px.x, projected_extent_px.y);
-
-#ifdef ZERO_AREA_CULLING
-				if (w < 1)
-					visible = false;
-#endif // ZERO_AREA_CULLING
-
-#ifdef OCCLUSION_CULLING
-				if (visible && closest_sphere_point.w > 0)
+				if (projection_valid)
 				{
-					uint mip_width, mip_height, mip_levels;
-					reprojected_depth.GetDimensions(0, mip_width, mip_height, mip_levels);
-					if (mip_width > 0 && mip_height > 0 && mip_levels > 0)
+					float radius = cam_sphere_distance * tan(asin(bounds.sphere.radius / cam_sphere_distance));
+					projection_valid = isfinite(radius);
+
+					if (projection_valid)
 					{
-						float lod = min(ceil(log2(max(1.0, w))), float(mip_levels - 1));
-						float4 depths = float4(
-							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_0, lod).r,
-							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_1, lod).r,
-							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_2, lod).r,
-							reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_3, lod).r
-						);
-						float min_depth = min(depths.x, min(depths.y, min(depths.z, depths.w)));
-						float sphere_depth = closest_sphere_point.z / closest_sphere_point.w;
-						if (sphere_depth < min_depth - 0.01)
-							visible = false;
+						float3 up = camera.up;
+						float3 right = cross(camera.forward, camera.up);
+
+						float3 corner_0 = bounds.sphere.center + up * radius + right * radius;
+						float3 corner_1 = bounds.sphere.center + up * radius - right * radius;
+						float3 corner_2 = bounds.sphere.center - up * radius + right * radius;
+						float3 corner_3 = bounds.sphere.center - up * radius - right * radius;
+
+						float4 corner_0_clip = mul(camera.view_projection, float4(corner_0, 1));
+						float4 corner_1_clip = mul(camera.view_projection, float4(corner_1, 1));
+						float4 corner_2_clip = mul(camera.view_projection, float4(corner_2, 1));
+						float4 corner_3_clip = mul(camera.view_projection, float4(corner_3, 1));
+
+						projection_valid =
+							all(isfinite(corner_0_clip)) && corner_0_clip.w > 0 &&
+							all(isfinite(corner_1_clip)) && corner_1_clip.w > 0 &&
+							all(isfinite(corner_2_clip)) && corner_2_clip.w > 0 &&
+							all(isfinite(corner_3_clip)) && corner_3_clip.w > 0;
+
+						if (projection_valid)
+						{
+							float2 corner_0_uv = clipspace_to_uv(corner_0_clip.xy / corner_0_clip.w);
+							float2 corner_1_uv = clipspace_to_uv(corner_1_clip.xy / corner_1_clip.w);
+							float2 corner_2_uv = clipspace_to_uv(corner_2_clip.xy / corner_2_clip.w);
+							float2 corner_3_uv = clipspace_to_uv(corner_3_clip.xy / corner_3_clip.w);
+
+							projection_valid =
+								all(isfinite(corner_0_uv)) &&
+								all(isfinite(corner_1_uv)) &&
+								all(isfinite(corner_2_uv)) &&
+								all(isfinite(corner_3_uv));
+
+							if (projection_valid)
+							{
+								float2 bounds_min_uv = min(min(corner_0_uv, corner_1_uv), min(corner_2_uv, corner_3_uv));
+								float2 bounds_max_uv = max(max(corner_0_uv, corner_1_uv), max(corner_2_uv, corner_3_uv));
+
+								projection_valid =
+									all(isfinite(bounds_min_uv)) &&
+									all(isfinite(bounds_max_uv)) &&
+									all(bounds_min_uv >= 0.0) &&
+									all(bounds_max_uv <= 1.0) &&
+									all(bounds_min_uv <= bounds_max_uv);
+
+								if (projection_valid)
+								{
+									float2 depth_uv_0 = bounds_min_uv;
+									float2 depth_uv_1 = float2(bounds_max_uv.x, bounds_min_uv.y);
+									float2 depth_uv_2 = float2(bounds_min_uv.x, bounds_max_uv.y);
+									float2 depth_uv_3 = bounds_max_uv;
+
+									float2 projected_extent_px = (bounds_max_uv - bounds_min_uv) * camera.internal_resolution;
+									float w = max(projected_extent_px.x, projected_extent_px.y);
+
+									if (isfinite(w))
+									{
+										#ifdef ZERO_AREA_CULLING
+										if (w < 1)
+										visible = false;
+										#endif // ZERO_AREA_CULLING
+
+										#ifdef OCCLUSION_CULLING
+										if (visible)
+										{
+											float3 closest_sphere_point_view =
+												sphere_center_view - normalize(sphere_center_view) * bounds.sphere.radius;
+											float4 closest_sphere_point = mul(camera.projection, float4(closest_sphere_point_view, 1));
+
+											if (all(isfinite(closest_sphere_point)) && closest_sphere_point.w > 0)
+											{
+												uint mip_width = 0;
+												uint mip_height = 0;
+												uint mip_levels = 0;
+												reprojected_depth.GetDimensions(0, mip_width, mip_height, mip_levels);
+
+												if (
+													mip_width > 0 &&
+														mip_height > 0 &&
+														mip_levels > 0 &&
+														mip_width == camera.internal_resolution.x &&
+														mip_height == camera.internal_resolution.y
+												)
+												{
+													uint expected_mip_levels = uint(firstbithigh(max(mip_width, mip_height))) + 1;
+													if (mip_levels == expected_mip_levels)
+													{
+														float2 lod_extent_px =
+															(bounds_max_uv - bounds_min_uv) * float2(mip_width, mip_height);
+														float lod_extent = max(lod_extent_px.x, lod_extent_px.y);
+
+														if (isfinite(lod_extent))
+														{
+															float lod = min(
+																ceil(log2(max(1.0, lod_extent))),
+																	float(mip_levels - 1)
+															);
+															float sphere_depth = closest_sphere_point.z / closest_sphere_point.w;
+
+															if (isfinite(sphere_depth) && sphere_depth >= 0 && sphere_depth <= 1)
+															{
+																float min_depth = min(
+																	reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_0, lod).r,
+																		min(
+																		reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_1, lod).r,
+																			min(
+																			reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_2, lod).r,
+																				reprojected_depth.SampleLevel(sampler_point_clamp, depth_uv_3, lod).r
+																		)
+																	)
+																);
+
+																if (isfinite(min_depth) && sphere_depth < min_depth - 0.01)
+																visible = false;
+															}
+													}
+											}
+									}
+							}
 					}
-				}
 #endif // OCCLUSION_CULLING
+                    }
+                }
+            }
+        }
+    }
+}
 			}
 		
 		}

@@ -30,7 +30,7 @@ void main(uint2 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
         const float4 depth_prev = input_depth.GatherRed(sampler_linear_clamp, uv_prev);
         depth = min(depth_prev.x, min(depth_prev.y, min(depth_prev.z, depth_prev.w)));
 
-        const float3 pos_prev = reconstruct_position(uv, depth, camera.previous_inverse_view_projection);
+        const float3 pos_prev = reconstruct_position(uv_prev, depth, camera.previous_inverse_view_projection);
         const float4 pos = mul(camera.view_projection, float4(pos_prev, 1));
 
         if (pos.w > 0)
