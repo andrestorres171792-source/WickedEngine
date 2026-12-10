@@ -53,6 +53,7 @@ namespace wi::physics
 	{
 		std::uint64_t steps = 0;
 		double simulatedSeconds = 0;
+		std::uint64_t updateErrors = 0;
 	};
 	SimulationStats GetSimulationStats(wi::scene::Scene& scene);
 
