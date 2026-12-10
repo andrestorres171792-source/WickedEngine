@@ -271,6 +271,8 @@ namespace wi::physics
 			PhysicsShapeCache physics_shape_cache;
 			float accumulator = 0;
 			float alpha = 0;
+			std::uint64_t simulation_steps = 0;
+			double simulated_seconds = 0;
 			bool activate_all_rigid_bodies = false;
 			bool optimize_broadphase = false;
 			float GetKinematicDT(float dt) const
@@ -2948,7 +2950,12 @@ namespace wi::physics
 					wi::jobsystem::Wait(ctx);
 				}
 
-				physics_scene.physics_system.Update(TIMESTEP, COLLISION_STEPS, &temp_allocator, &job_system);
+				const auto update_error = physics_scene.physics_system.Update(TIMESTEP, COLLISION_STEPS, &temp_allocator, &job_system);
+				if (update_error == EPhysicsUpdateError::None)
+				{
+					++physics_scene.simulation_steps;
+					physics_scene.simulated_seconds += static_cast<double>(TIMESTEP);
+				}
 				physics_scene.accumulator = next_accumulator;
 			}
 			physics_scene.alpha = physics_scene.accumulator / TIMESTEP;
@@ -4211,6 +4218,12 @@ namespace wi::physics
 
 			op.internal_state = internal_state;
 		}
+	}
+
+	SimulationStats GetSimulationStats(Scene& scene)
+	{
+		const auto& physics_scene = jolt::GetPhysicsScene(scene);
+		return { physics_scene.simulation_steps, physics_scene.simulated_seconds };
 	}
 
 }

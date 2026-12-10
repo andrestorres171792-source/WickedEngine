@@ -5,6 +5,7 @@
 #include "wiPrimitive.h"
 
 #include <memory>
+#include <cstdint>
 
 namespace wi::physics
 {
@@ -47,6 +48,13 @@ namespace wi::physics
 	// Set frames per second value of physics simulation (default = 120 FPS)
 	void SetFrameRate(float value);
 	float GetFrameRate();
+
+	struct SimulationStats
+	{
+		std::uint64_t steps = 0;
+		double simulatedSeconds = 0;
+	};
+	SimulationStats GetSimulationStats(wi::scene::Scene& scene);
 
 	// Set character collision tolerance
 	//	Higher values push the character farther from surfaces,
