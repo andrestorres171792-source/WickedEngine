@@ -2952,10 +2952,15 @@ namespace wi::physics
 				}
 
 				const auto update_error = physics_scene.physics_system.Update(TIMESTEP, COLLISION_STEPS, &temp_allocator, &job_system);
-				++physics_scene.simulation_steps;
-				physics_scene.simulated_seconds += static_cast<double>(TIMESTEP);
-				if (update_error != EPhysicsUpdateError::None)
+				if (update_error == EPhysicsUpdateError::None)
+				{
+					++physics_scene.simulation_steps;
+					physics_scene.simulated_seconds += static_cast<double>(TIMESTEP);
+				}
+				else
+				{
 					++physics_scene.simulation_errors;
+				}
 				physics_scene.accumulator = next_accumulator;
 			}
 			physics_scene.alpha = physics_scene.accumulator / TIMESTEP;
