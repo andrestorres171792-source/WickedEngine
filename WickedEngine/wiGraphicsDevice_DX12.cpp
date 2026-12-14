@@ -4154,6 +4154,7 @@ std::mutex queue_locker;
 	}
 	bool GraphicsDevice_DX12::CreateShader(ShaderStage stage, const void* shadercode, size_t shadercode_size, Shader* shader, const char* entrypoint) const
 	{
+        const bool telemetryEnabled = GraphicsDevice::IsPipelineTelemetryEnabled();
 		auto internal_state = wi::allocator::make_shared<PipelineState_DX12>();
 		internal_state->allocationhandler = allocationhandler;
 		shader->internal_state = internal_state;
@@ -4690,9 +4691,10 @@ std::mutex queue_locker;
                 TelemetryFillAdapter(telemetryEvent, adapterLuid, vendorId, deviceId);
                 TelemetryFillRenderPass(telemetryEvent, renderpass_info);
                 EmitPipelineTelemetryEvent(telemetryEvent);
+                const uint64_t nativeStartNs = TelemetryNowNs();
                 createHr = device->CreatePipelineState(&streamDesc, PPV_ARGS(internal_state->resource));
                 telemetryEvent.kind = PipelineTelemetryKind::CreateEnd;
-                telemetryEvent.startNs = 0;
+                telemetryEvent.startNs = nativeStartNs;
                 telemetryEvent.endNs = TelemetryNowNs();
                 telemetryEvent.resultCode = int64_t(createHr);
                 telemetryEvent.nativeApiCalls = 1;
@@ -4704,8 +4706,9 @@ std::mutex queue_locker;
             {
                 createHr = device->CreatePipelineState(&streamDesc, PPV_ARGS(internal_state->resource));
             }
-            dx12_assert(SUCCEEDED(createHr), "CreatePipelineState");
-            if (FAILED(createHr)) return false;
+            HRESULT hr = createHr;
+            dx12_assert(SUCCEEDED(hr), "CreatePipelineState");
+            if (FAILED(hr)) return false;
 		}
 
         if (telemetryEnabled && renderpass_info == nullptr)
@@ -5035,10 +5038,11 @@ std::mutex queue_locker;
             telemetryEvent.success = SUCCEEDED(createHr);
             EmitPipelineTelemetryEvent(telemetryEvent);
         }
-        dx12_assert(SUCCEEDED(createHr), "CreateStateObject");
-        if (FAILED(createHr)) return false;
+        HRESULT hr = createHr;
+        dx12_assert(SUCCEEDED(hr), "CreateStateObject");
+        if (FAILED(hr)) return false;
 
-		HRESULT hr = dx12_check(internal_state->resource.As(&internal_state->stateObjectProperties));
+		hr = dx12_check(internal_state->resource.As(&internal_state->stateObjectProperties));
 
 		return SUCCEEDED(hr);
 	}
