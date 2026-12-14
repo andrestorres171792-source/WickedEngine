@@ -31,12 +31,241 @@ DEFINE_GUID(D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN, 0x5b11d51b, 0x2f4c, 0x4452, 0x
 
 #include <sstream>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <intrin.h> // _BitScanReverse64
 
 using namespace Microsoft::WRL;
 
 namespace wi::graphics
 {
+namespace
+{
+    constexpr uint64_t TELEMETRY_FNV_OFFSET = 14695981039346656037ull;
+    constexpr uint64_t TELEMETRY_FNV_PRIME = 1099511628211ull;
+    std::atomic<uint64_t> g_pipelineTelemetryAttemptId{1};
+
+    uint64_t TelemetryNowNs()
+    {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    uint64_t TelemetryHashBytes(const void* data, size_t size, uint64_t hash = TELEMETRY_FNV_OFFSET)
+    {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < size; ++i)
+        {
+            hash ^= bytes[i];
+            hash *= TELEMETRY_FNV_PRIME;
+        }
+        return hash;
+    }
+
+    template<typename T>
+    void TelemetryHashValue(uint64_t& hash, const T& value)
+    {
+        hash = TelemetryHashBytes(&value, sizeof(value), hash);
+    }
+
+    void TelemetryHashString(uint64_t& hash, const std::string& value)
+    {
+        const uint64_t size = value.size();
+        TelemetryHashValue(hash, size);
+        hash = TelemetryHashBytes(value.data(), value.size(), hash);
+    }
+
+    uint64_t TelemetryHashRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc)
+    {
+        if (desc == nullptr || desc->Version != D3D_ROOT_SIGNATURE_VERSION_1_1) return 0;
+        uint64_t hash = TELEMETRY_FNV_OFFSET;
+        const auto& root = desc->Desc_1_1;
+        TelemetryHashValue(hash, root.Flags);
+        TelemetryHashValue(hash, root.NumParameters);
+        for (uint32_t i = 0; i < root.NumParameters; ++i)
+        {
+            const auto& parameter = root.pParameters[i];
+            TelemetryHashValue(hash, parameter.ParameterType);
+            TelemetryHashValue(hash, parameter.ShaderVisibility);
+            switch (parameter.ParameterType)
+            {
+            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+                TelemetryHashValue(hash, parameter.DescriptorTable.NumDescriptorRanges);
+                for (uint32_t r = 0; r < parameter.DescriptorTable.NumDescriptorRanges; ++r)
+                {
+                    const auto& range = parameter.DescriptorTable.pDescriptorRanges[r];
+                    TelemetryHashValue(hash, range.RangeType);
+                    TelemetryHashValue(hash, range.NumDescriptors);
+                    TelemetryHashValue(hash, range.BaseShaderRegister);
+                    TelemetryHashValue(hash, range.RegisterSpace);
+                    TelemetryHashValue(hash, range.Flags);
+                    TelemetryHashValue(hash, range.OffsetInDescriptorsFromTableStart);
+                }
+                break;
+            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+                TelemetryHashValue(hash, parameter.Constants.Num32BitValues);
+                TelemetryHashValue(hash, parameter.Constants.ShaderRegister);
+                TelemetryHashValue(hash, parameter.Constants.RegisterSpace);
+                break;
+            default:
+                TelemetryHashValue(hash, parameter.Descriptor.ShaderRegister);
+                TelemetryHashValue(hash, parameter.Descriptor.RegisterSpace);
+                TelemetryHashValue(hash, parameter.Descriptor.Flags);
+                break;
+            }
+        }
+        TelemetryHashValue(hash, root.NumStaticSamplers);
+        for (uint32_t i = 0; i < root.NumStaticSamplers; ++i)
+        {
+            const auto& sampler = root.pStaticSamplers[i];
+            TelemetryHashValue(hash, sampler.Filter);
+            TelemetryHashValue(hash, sampler.AddressU);
+            TelemetryHashValue(hash, sampler.AddressV);
+            TelemetryHashValue(hash, sampler.AddressW);
+            TelemetryHashValue(hash, sampler.MipLODBias);
+            TelemetryHashValue(hash, sampler.MaxAnisotropy);
+            TelemetryHashValue(hash, sampler.ComparisonFunc);
+            TelemetryHashValue(hash, sampler.BorderColor);
+            TelemetryHashValue(hash, sampler.MinLOD);
+            TelemetryHashValue(hash, sampler.MaxLOD);
+            TelemetryHashValue(hash, sampler.ShaderRegister);
+            TelemetryHashValue(hash, sampler.RegisterSpace);
+            TelemetryHashValue(hash, sampler.ShaderVisibility);
+        }
+        return hash;
+    }
+
+    uint64_t TelemetryHashGraphicsDescriptor(
+        const PipelineStateDesc& desc,
+        const RasterizerState& rasterizer,
+        const DepthStencilState& depthStencil,
+        const BlendState& blend,
+        const uint64_t* shaderHashes,
+        uint64_t rootSignatureHash)
+    {
+        uint64_t hash = TELEMETRY_FNV_OFFSET;
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            if (shaderHashes[i] != 0)
+            {
+                TelemetryHashValue(hash, i);
+                TelemetryHashValue(hash, shaderHashes[i]);
+            }
+        }
+        TelemetryHashValue(hash, rootSignatureHash);
+        TelemetryHashValue(hash, desc.pt);
+        TelemetryHashValue(hash, desc.patch_control_points);
+        TelemetryHashValue(hash, desc.sample_mask);
+        TelemetryHashValue(hash, rasterizer.fill_mode);
+        TelemetryHashValue(hash, rasterizer.cull_mode);
+        TelemetryHashValue(hash, rasterizer.front_counter_clockwise);
+        TelemetryHashValue(hash, rasterizer.depth_bias);
+        TelemetryHashValue(hash, rasterizer.depth_bias_clamp);
+        TelemetryHashValue(hash, rasterizer.slope_scaled_depth_bias);
+        TelemetryHashValue(hash, rasterizer.depth_clip_enable);
+        TelemetryHashValue(hash, rasterizer.multisample_enable);
+        TelemetryHashValue(hash, rasterizer.antialiased_line_enable);
+        TelemetryHashValue(hash, rasterizer.conservative_rasterization_enable);
+        TelemetryHashValue(hash, rasterizer.forced_sample_count);
+        TelemetryHashValue(hash, depthStencil.depth_enable);
+        TelemetryHashValue(hash, depthStencil.depth_write_mask);
+        TelemetryHashValue(hash, depthStencil.depth_func);
+        TelemetryHashValue(hash, depthStencil.stencil_enable);
+        TelemetryHashValue(hash, depthStencil.stencil_read_mask);
+        TelemetryHashValue(hash, depthStencil.stencil_write_mask);
+        auto hashStencilFace = [&](const DepthStencilState::DepthStencilOp& face) {
+            TelemetryHashValue(hash, face.stencil_fail_op);
+            TelemetryHashValue(hash, face.stencil_depth_fail_op);
+            TelemetryHashValue(hash, face.stencil_pass_op);
+            TelemetryHashValue(hash, face.stencil_func);
+        };
+        hashStencilFace(depthStencil.front_face);
+        hashStencilFace(depthStencil.back_face);
+        TelemetryHashValue(hash, depthStencil.depth_bounds_test_enable);
+        TelemetryHashValue(hash, blend.alpha_to_coverage_enable);
+        TelemetryHashValue(hash, blend.independent_blend_enable);
+        for (const auto& target : blend.render_target)
+        {
+            TelemetryHashValue(hash, target.blend_enable);
+            TelemetryHashValue(hash, target.src_blend);
+            TelemetryHashValue(hash, target.dest_blend);
+            TelemetryHashValue(hash, target.blend_op);
+            TelemetryHashValue(hash, target.src_blend_alpha);
+            TelemetryHashValue(hash, target.dest_blend_alpha);
+            TelemetryHashValue(hash, target.blend_op_alpha);
+            TelemetryHashValue(hash, target.render_target_write_mask);
+        }
+        const uint32_t elementCount = desc.il ? uint32_t(desc.il->elements.size()) : 0;
+        TelemetryHashValue(hash, elementCount);
+        if (desc.il != nullptr)
+        {
+            for (const auto& element : desc.il->elements)
+            {
+                TelemetryHashString(hash, element.semantic_name);
+                TelemetryHashValue(hash, element.semantic_index);
+                TelemetryHashValue(hash, element.format);
+                TelemetryHashValue(hash, element.input_slot);
+                TelemetryHashValue(hash, element.aligned_byte_offset);
+                TelemetryHashValue(hash, element.input_slot_class);
+            }
+        }
+        return hash;
+    }
+
+    uint64_t TelemetryHashComputeDescriptor(uint64_t shaderHash, uint64_t rootSignatureHash)
+    {
+        uint64_t hash = TELEMETRY_FNV_OFFSET;
+        const uint32_t computeStage = uint32_t(ShaderStage::CS);
+        TelemetryHashValue(hash, computeStage);
+        TelemetryHashValue(hash, shaderHash);
+        TelemetryHashValue(hash, rootSignatureHash);
+        return hash;
+    }
+
+    uint64_t TelemetryPipelineId(
+        uint64_t descriptorHash,
+        uint64_t renderpassHash,
+        uint32_t adapterLuidHigh,
+        uint32_t adapterLuidLow)
+    {
+        uint64_t hash = TELEMETRY_FNV_OFFSET;
+        const uint32_t backend = uint32_t(PipelineTelemetryBackend::D3D12);
+        TelemetryHashValue(hash, backend);
+        TelemetryHashValue(hash, adapterLuidHigh);
+        TelemetryHashValue(hash, adapterLuidLow);
+        TelemetryHashValue(hash, descriptorHash);
+        TelemetryHashValue(hash, renderpassHash);
+        return hash;
+    }
+
+    void TelemetryFillAdapter(
+        PipelineTelemetryEvent& event,
+        const LUID& luid,
+        uint32_t vendorId,
+        uint32_t deviceId)
+    {
+        event.backend = PipelineTelemetryBackend::D3D12;
+        event.adapterLuidHigh = uint32_t(luid.HighPart);
+        event.adapterLuidLow = luid.LowPart;
+        event.vendorId = vendorId;
+        event.deviceId = deviceId;
+        event.workerThreadId = uint64_t(::GetCurrentThreadId());
+    }
+
+    void TelemetryFillRenderPass(PipelineTelemetryEvent& event, const RenderPassInfo* renderpass)
+    {
+        if (renderpass == nullptr) return;
+        event.renderpassHash = renderpass->get_hash();
+        event.renderTargetCount = std::min(renderpass->rt_count, 8u);
+        for (uint32_t i = 0; i < event.renderTargetCount; ++i)
+        {
+            event.renderTargetFormats[i] = uint32_t(renderpass->rt_formats[i]);
+        }
+        event.depthStencilFormat = uint32_t(renderpass->ds_format);
+        event.sampleCount = renderpass->sample_count;
+    }
+}
+
 namespace dx12_internal
 {
 #ifdef PLATFORM_XBOX
@@ -1500,6 +1729,11 @@ namespace dx12_internal
 	{
 		wi::allocator::shared_ptr<GraphicsDevice_DX12::AllocationHandler> allocationhandler;
 		ComPtr<ID3D12PipelineState> resource;
+        uint64_t shader_hash = 0;
+        uint64_t root_signature_hash = 0;
+        uint64_t descriptor_hash = 0;
+        uint64_t shader_hashes[16] = {};
+        uint32_t shader_count = 0;
 		ComPtr<ID3D12RootSignature> rootSignature;
 
 		wi::vector<uint8_t> shadercode;
@@ -2166,6 +2400,29 @@ std::mutex queue_locker;
 		PipelineHash pipeline_hash = commandlist.prev_pipeline_hash;
 
 		auto internal_state = to_internal(pso);
+        auto emitirCacheHit = [&](PipelineTelemetrySource source) {
+            if (!GraphicsDevice::IsPipelineTelemetryEnabled()) return;
+            PipelineTelemetryEvent event;
+            event.kind = PipelineTelemetryKind::CacheHit;
+            event.source = source;
+            event.pipelineId = TelemetryPipelineId(
+                internal_state->descriptor_hash,
+                pipeline_hash.renderpass_hash,
+                uint32_t(device->GetAdapterLuid().HighPart),
+                device->GetAdapterLuid().LowPart);
+            event.descriptorHash = internal_state->descriptor_hash;
+            event.rootSignatureHash = internal_state->root_signature_hash;
+            for (uint32_t i = 0; i < 16; ++i) event.shaderHashes[i] = internal_state->shader_hashes[i];
+            event.shaderCount = internal_state->shader_count;
+            event.renderpassHash = pipeline_hash.renderpass_hash;
+            event.startNs = TelemetryNowNs();
+            event.endNs = event.startNs;
+            event.commandListId = commandlist.id;
+            event.success = true;
+            TelemetryFillAdapter(event, device->GetAdapterLuid(), vendorId, deviceId);
+            TelemetryFillRenderPass(event, &commandlist.renderpass_info);
+            EmitPipelineTelemetryEvent(event);
+        };
 
 		ID3D12PipelineState* pipeline = nullptr;
 		auto it = pipelines_global.find(pipeline_hash);
@@ -2177,6 +2434,7 @@ std::mutex queue_locker;
 				{
 					auto pipeline_internal = to_internal(&x.second);
 					pipeline = pipeline_internal->resource.Get();
+                    emitirCacheHit(PipelineTelemetrySource::MemoryWorker);
 					break;
 				}
 			}
@@ -2184,7 +2442,9 @@ std::mutex queue_locker;
 			if (pipeline == nullptr)
 			{
 				PipelineState just_in_time_pso;
-				bool success = CreatePipelineState(&pso->desc, &just_in_time_pso, &commandlist.renderpass_info);
+				bool success = CreatePipelineStateInternal(
+                    &pso->desc, &just_in_time_pso, &commandlist.renderpass_info,
+                    PipelineTelemetrySource::Jit, commandlist.id);
 				assert(success);
 
 				commandlist.pipelines_worker.push_back(std::make_pair(pipeline_hash, just_in_time_pso));
@@ -2197,6 +2457,7 @@ std::mutex queue_locker;
 		{
 			auto pipeline_internal = to_internal(&it->second);
 			pipeline = pipeline_internal->resource.Get();
+            emitirCacheHit(PipelineTelemetrySource::MemoryGlobal);
 		}
 		assert(pipeline != nullptr);
 
@@ -3914,6 +4175,7 @@ std::mutex queue_locker;
 			if (SUCCEEDED(hr))
 			{
 				assert(internal_state->rootsig_desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1);
+                if (telemetryEnabled) internal_state->root_signature_hash = TelemetryHashRootSignature(internal_state->rootsig_desc);
 
 				hr = dx12_check(device->CreateRootSignature(
 					0,
@@ -3931,6 +4193,12 @@ std::mutex queue_locker;
 			internal_state->rootsig_optimizer.init(*internal_state->rootsig_desc);
 		}
 
+        if (telemetryEnabled)
+        {
+            internal_state->shader_hash = TelemetryHashBytes(
+                internal_state->shadercode.data(), internal_state->shadercode.size());
+        }
+
 		if (stage == ShaderStage::CS)
 		{
 			struct PSO_STREAM
@@ -3946,7 +4214,40 @@ std::mutex queue_locker;
 			streamDesc.pPipelineStateSubobjectStream = &stream;
 			streamDesc.SizeInBytes = sizeof(stream);
 
-			hr = dx12_check(device->CreatePipelineState(&streamDesc, PPV_ARGS(internal_state->resource)));
+            PipelineTelemetryEvent telemetryEvent;
+            if (telemetryEnabled)
+            {
+                const uint64_t descriptorHash = TelemetryHashComputeDescriptor(
+                    internal_state->shader_hash, internal_state->root_signature_hash);
+                const LUID adapterLuid = device->GetAdapterLuid();
+                const uint64_t pipelineId = TelemetryPipelineId(
+                    descriptorHash, 0, uint32_t(adapterLuid.HighPart), adapterLuid.LowPart);
+                telemetryEvent.kind = PipelineTelemetryKind::CreateStart;
+                telemetryEvent.source = PipelineTelemetrySource::ShaderCreate;
+                telemetryEvent.attemptId = g_pipelineTelemetryAttemptId.fetch_add(1, std::memory_order_relaxed);
+                telemetryEvent.pipelineId = pipelineId;
+                telemetryEvent.descriptorHash = descriptorHash;
+                telemetryEvent.rootSignatureHash = internal_state->root_signature_hash;
+                telemetryEvent.shaderHashes[7] = internal_state->shader_hash;
+                telemetryEvent.shaderCount = internal_state->shader_hash == 0 ? 0u : 1u;
+                telemetryEvent.startNs = TelemetryNowNs();
+                TelemetryFillAdapter(telemetryEvent, adapterLuid, vendorId, deviceId);
+                EmitPipelineTelemetryEvent(telemetryEvent);
+            }
+            hr = device->CreatePipelineState(&streamDesc, PPV_ARGS(internal_state->resource));
+            if (telemetryEnabled)
+            {
+                telemetryEvent.kind = PipelineTelemetryKind::CreateEnd;
+                telemetryEvent.startNs = 0;
+                telemetryEvent.endNs = TelemetryNowNs();
+                telemetryEvent.resultCode = int64_t(hr);
+                telemetryEvent.nativeApiCalls = 1;
+                telemetryEvent.hasResult = true;
+                telemetryEvent.success = SUCCEEDED(hr);
+                EmitPipelineTelemetryEvent(telemetryEvent);
+            }
+            dx12_assert(SUCCEEDED(hr), "CreatePipelineState");
+            if (FAILED(hr)) return false;
 		}
 
 		if (stage == ShaderStage::VS)
@@ -4094,15 +4395,52 @@ std::mutex queue_locker;
 		return SUCCEEDED(hr);
 	}
 	bool GraphicsDevice_DX12::CreatePipelineState(const PipelineStateDesc* desc, PipelineState* pso, const RenderPassInfo* renderpass_info) const
+    {
+        return CreatePipelineStateInternal(
+            desc, pso, renderpass_info,
+            renderpass_info == nullptr ? PipelineTelemetrySource::Deferred : PipelineTelemetrySource::Prewarm,
+            0);
+    }
+
+    bool GraphicsDevice_DX12::CreatePipelineStateInternal(
+        const PipelineStateDesc* desc,
+        PipelineState* pso,
+        const RenderPassInfo* renderpass_info,
+        PipelineTelemetrySource source,
+        uint32_t commandListId) const
 	{
 		auto internal_state = wi::allocator::make_shared<PipelineState_DX12>();
 		internal_state->allocationhandler = allocationhandler;
 		pso->internal_state = internal_state;
 		pso->desc = *desc;
+        const bool telemetryEnabled = GraphicsDevice::IsPipelineTelemetryEnabled();
+
+        auto copyShaderHash = [&](const Shader* shader, uint32_t slot) {
+            if (!telemetryEnabled || shader == nullptr) return;
+            const auto* shaderState = to_internal(shader);
+            internal_state->shader_hashes[slot] = shaderState->shader_hash;
+            if (shaderState->shader_hash != 0) ++internal_state->shader_count;
+            if (internal_state->root_signature_hash == 0) {
+                internal_state->root_signature_hash = shaderState->root_signature_hash;
+            }
+        };
+        copyShaderHash(desc->vs, 2);
+        copyShaderHash(desc->hs, 3);
+        copyShaderHash(desc->ds, 4);
+        copyShaderHash(desc->gs, 5);
+        copyShaderHash(desc->ps, 6);
+        copyShaderHash(desc->ms, 0);
+        copyShaderHash(desc->as, 1);
 
 		const RasterizerState& rs_desc = pso->desc.rs != nullptr ? *pso->desc.rs : default_rasterizerstate;
 		const DepthStencilState& dss_desc = pso->desc.dss != nullptr ? *pso->desc.dss : default_depthstencilstate;
 		const BlendState& bs_desc = pso->desc.bs != nullptr ? *pso->desc.bs : default_blendstate;
+        if (telemetryEnabled)
+        {
+            internal_state->descriptor_hash = TelemetryHashGraphicsDescriptor(
+                pso->desc, rs_desc, dss_desc, bs_desc,
+                internal_state->shader_hashes, internal_state->root_signature_hash);
+        }
 
 		auto& stream = internal_state->stream;
 		//stream.stream1.Flags |= D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS; // doesn't work on windows 10
@@ -4330,9 +4668,64 @@ std::mutex queue_locker;
 				streamDesc.SizeInBytes += sizeof(stream.stream2);
 			}
 
-			dx12_check(device->CreatePipelineState(&streamDesc, PPV_ARGS(internal_state->resource)));
+            HRESULT createHr = E_FAIL;
+            if (telemetryEnabled)
+            {
+                const LUID adapterLuid = device->GetAdapterLuid();
+                const uint64_t renderpassHash = renderpass_info->get_hash();
+                const uint64_t pipelineId = TelemetryPipelineId(
+                    internal_state->descriptor_hash, renderpassHash,
+                    uint32_t(adapterLuid.HighPart), adapterLuid.LowPart);
+                PipelineTelemetryEvent telemetryEvent;
+                telemetryEvent.kind = PipelineTelemetryKind::CreateStart;
+                telemetryEvent.source = source;
+                telemetryEvent.attemptId = g_pipelineTelemetryAttemptId.fetch_add(1, std::memory_order_relaxed);
+                telemetryEvent.pipelineId = pipelineId;
+                telemetryEvent.descriptorHash = internal_state->descriptor_hash;
+                telemetryEvent.rootSignatureHash = internal_state->root_signature_hash;
+                for (uint32_t i = 0; i < 16; ++i) telemetryEvent.shaderHashes[i] = internal_state->shader_hashes[i];
+                telemetryEvent.shaderCount = internal_state->shader_count;
+                telemetryEvent.commandListId = commandListId;
+                telemetryEvent.startNs = TelemetryNowNs();
+                TelemetryFillAdapter(telemetryEvent, adapterLuid, vendorId, deviceId);
+                TelemetryFillRenderPass(telemetryEvent, renderpass_info);
+                EmitPipelineTelemetryEvent(telemetryEvent);
+                createHr = device->CreatePipelineState(&streamDesc, PPV_ARGS(internal_state->resource));
+                telemetryEvent.kind = PipelineTelemetryKind::CreateEnd;
+                telemetryEvent.startNs = 0;
+                telemetryEvent.endNs = TelemetryNowNs();
+                telemetryEvent.resultCode = int64_t(createHr);
+                telemetryEvent.nativeApiCalls = 1;
+                telemetryEvent.hasResult = true;
+                telemetryEvent.success = SUCCEEDED(createHr);
+                EmitPipelineTelemetryEvent(telemetryEvent);
+            }
+            else
+            {
+                createHr = device->CreatePipelineState(&streamDesc, PPV_ARGS(internal_state->resource));
+            }
+            dx12_assert(SUCCEEDED(createHr), "CreatePipelineState");
+            if (FAILED(createHr)) return false;
 		}
 
+        if (telemetryEnabled && renderpass_info == nullptr)
+        {
+            const LUID adapterLuid = device->GetAdapterLuid();
+            PipelineTelemetryEvent telemetryEvent;
+            telemetryEvent.kind = PipelineTelemetryKind::DescriptorDeferred;
+            telemetryEvent.source = PipelineTelemetrySource::Deferred;
+            telemetryEvent.pipelineId = TelemetryPipelineId(
+                internal_state->descriptor_hash, 0,
+                uint32_t(adapterLuid.HighPart), adapterLuid.LowPart);
+            telemetryEvent.descriptorHash = internal_state->descriptor_hash;
+            telemetryEvent.rootSignatureHash = internal_state->root_signature_hash;
+            for (uint32_t i = 0; i < 16; ++i) telemetryEvent.shaderHashes[i] = internal_state->shader_hashes[i];
+            telemetryEvent.shaderCount = internal_state->shader_count;
+            telemetryEvent.startNs = TelemetryNowNs();
+            telemetryEvent.endNs = telemetryEvent.startNs;
+            TelemetryFillAdapter(telemetryEvent, adapterLuid, vendorId, deviceId);
+            EmitPipelineTelemetryEvent(telemetryEvent);
+        }
 		return true;
 	}
 	bool GraphicsDevice_DX12::CreateRaytracingAccelerationStructure(const RaytracingAccelerationStructureDesc* desc, RaytracingAccelerationStructure* bvh) const
@@ -4582,7 +4975,68 @@ std::mutex queue_locker;
 		stateobjectdesc.NumSubobjects = (UINT)subobjects.size();
 		stateobjectdesc.pSubobjects = subobjects.data();
 
-		dx12_check(device->CreateStateObject(&stateobjectdesc, PPV_ARGS(internal_state->resource)));
+        const bool telemetryEnabled = GraphicsDevice::IsPipelineTelemetryEnabled();
+        PipelineTelemetryEvent telemetryEvent;
+        if (telemetryEnabled)
+        {
+            const LUID adapterLuid = device->GetAdapterLuid();
+            uint64_t descriptorHash = TELEMETRY_FNV_OFFSET;
+            uint64_t rootSignatureHash = 0;
+            uint64_t shaderHashes[16] = {};
+            const uint32_t shaderCount = uint32_t(desc->shader_libraries.size());
+            TelemetryHashValue(descriptorHash, desc->max_trace_recursion_depth);
+            TelemetryHashValue(descriptorHash, desc->max_attribute_size_in_bytes);
+            TelemetryHashValue(descriptorHash, desc->max_payload_size_in_bytes);
+            TelemetryHashValue(descriptorHash, shaderCount);
+            for (uint32_t i = 0; i < shaderCount; ++i)
+            {
+                const auto& library = desc->shader_libraries[i];
+                const auto* shaderInternal = to_internal(library.shader);
+                if (i < 16) shaderHashes[i] = shaderInternal->shader_hash;
+                if (rootSignatureHash == 0) rootSignatureHash = shaderInternal->root_signature_hash;
+                TelemetryHashValue(descriptorHash, shaderInternal->shader_hash);
+                TelemetryHashString(descriptorHash, library.function_name);
+            }
+            const uint32_t hitGroupCount = uint32_t(desc->hit_groups.size());
+            TelemetryHashValue(descriptorHash, hitGroupCount);
+            for (const auto& group : desc->hit_groups)
+            {
+                TelemetryHashValue(descriptorHash, group.type);
+                TelemetryHashString(descriptorHash, group.name);
+                TelemetryHashValue(descriptorHash, group.general_shader);
+                TelemetryHashValue(descriptorHash, group.closest_hit_shader);
+                TelemetryHashValue(descriptorHash, group.any_hit_shader);
+                TelemetryHashValue(descriptorHash, group.intersection_shader);
+            }
+            TelemetryHashValue(descriptorHash, rootSignatureHash);
+            const uint64_t pipelineId = TelemetryPipelineId(
+                descriptorHash, 0, uint32_t(adapterLuid.HighPart), adapterLuid.LowPart);
+            telemetryEvent.kind = PipelineTelemetryKind::CreateStart;
+            telemetryEvent.source = PipelineTelemetrySource::Raytracing;
+            telemetryEvent.attemptId = g_pipelineTelemetryAttemptId.fetch_add(1, std::memory_order_relaxed);
+            telemetryEvent.pipelineId = pipelineId;
+            telemetryEvent.descriptorHash = descriptorHash;
+            telemetryEvent.rootSignatureHash = rootSignatureHash;
+            telemetryEvent.shaderCount = std::min(shaderCount, 16u);
+            for (uint32_t i = 0; i < telemetryEvent.shaderCount; ++i) telemetryEvent.shaderHashes[i] = shaderHashes[i];
+            telemetryEvent.startNs = TelemetryNowNs();
+            TelemetryFillAdapter(telemetryEvent, adapterLuid, vendorId, deviceId);
+            EmitPipelineTelemetryEvent(telemetryEvent);
+        }
+        const HRESULT createHr = device->CreateStateObject(&stateobjectdesc, PPV_ARGS(internal_state->resource));
+        if (telemetryEnabled)
+        {
+            telemetryEvent.kind = PipelineTelemetryKind::CreateEnd;
+            telemetryEvent.startNs = 0;
+            telemetryEvent.endNs = TelemetryNowNs();
+            telemetryEvent.resultCode = int64_t(createHr);
+            telemetryEvent.nativeApiCalls = 1;
+            telemetryEvent.hasResult = true;
+            telemetryEvent.success = SUCCEEDED(createHr);
+            EmitPipelineTelemetryEvent(telemetryEvent);
+        }
+        dx12_assert(SUCCEEDED(createHr), "CreateStateObject");
+        if (FAILED(createHr)) return false;
 
 		HRESULT hr = dx12_check(internal_state->resource.As(&internal_state->stateObjectProperties));
 
@@ -5392,6 +5846,29 @@ std::mutex queue_locker;
 
 		return cmd;
 	}
+    HRESULT GraphicsDevice_DX12::PresentWithTelemetry(
+        IDXGISwapChain* swapchain,
+        UINT syncInterval,
+        UINT flags) const
+    {
+        if (!GraphicsDevice::IsPipelineTelemetryEnabled())
+            return swapchain->Present(syncInterval, flags);
+        const LUID adapterLuid = device->GetAdapterLuid();
+        PipelineTelemetryEvent event;
+        event.kind = PipelineTelemetryKind::Present;
+        event.source = PipelineTelemetrySource::RenderLoop;
+        event.frameIndex = FRAMECOUNT + 1;
+        event.startNs = TelemetryNowNs();
+        const HRESULT hr = swapchain->Present(syncInterval, flags);
+        event.endNs = TelemetryNowNs();
+        event.resultCode = int64_t(hr);
+        event.hasResult = true;
+        event.success = SUCCEEDED(hr);
+        TelemetryFillAdapter(event, adapterLuid, vendorId, deviceId);
+        EmitPipelineTelemetryEvent(event);
+        return hr;
+    }
+
 	void GraphicsDevice_DX12::SubmitCommandLists()
 	{
 #ifdef PLATFORM_XBOX
@@ -5456,6 +5933,27 @@ std::mutex queue_locker;
 					if (pipelines_global.count(x.first) == 0)
 					{
 						pipelines_global[x.first] = x.second;
+                        if (GraphicsDevice::IsPipelineTelemetryEnabled())
+                        {
+                            auto* promotedInternal = to_internal(&x.second);
+                            const LUID adapterLuid = device->GetAdapterLuid();
+                            PipelineTelemetryEvent telemetryEvent;
+                            telemetryEvent.kind = PipelineTelemetryKind::CachePromote;
+                            telemetryEvent.source = PipelineTelemetrySource::MemoryGlobal;
+                            telemetryEvent.pipelineId = TelemetryPipelineId(
+                                promotedInternal->descriptor_hash, x.first.renderpass_hash,
+                                uint32_t(adapterLuid.HighPart), adapterLuid.LowPart);
+                            telemetryEvent.descriptorHash = promotedInternal->descriptor_hash;
+                            telemetryEvent.rootSignatureHash = promotedInternal->root_signature_hash;
+                            for (uint32_t i = 0; i < 16; ++i) telemetryEvent.shaderHashes[i] = promotedInternal->shader_hashes[i];
+                            telemetryEvent.shaderCount = promotedInternal->shader_count;
+                            telemetryEvent.renderpassHash = x.first.renderpass_hash;
+                            telemetryEvent.startNs = TelemetryNowNs();
+                            telemetryEvent.endNs = telemetryEvent.startNs;
+                            telemetryEvent.success = true;
+                            TelemetryFillAdapter(telemetryEvent, adapterLuid, vendorId, deviceId);
+                            EmitPipelineTelemetryEvent(telemetryEvent);
+                        }
 					}
 				}
 				commandlist.pipelines_worker.clear();
@@ -5499,7 +5997,7 @@ std::mutex queue_locker;
 						presentFlags = DXGI_PRESENT_ALLOW_TEARING;
 					}
 
-					HRESULT hr = dx12_check(swapchain_internal->swapChain->Present(swapchain->desc.vsync, presentFlags));
+					HRESULT hr = dx12_check(PresentWithTelemetry(swapchain_internal->swapChain.Get(),swapchain->desc.vsync, presentFlags));
 
 					// If the device was reset we must completely reinitialize the renderer.
 					if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)

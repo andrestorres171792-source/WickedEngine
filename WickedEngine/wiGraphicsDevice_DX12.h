@@ -293,6 +293,14 @@ namespace wi::graphics
 		wi::unordered_map<PipelineHash, PipelineState> pipelines_global;
 
 		void pso_validate(CommandList cmd);
+        bool CreatePipelineStateInternal(
+            const PipelineStateDesc* desc,
+            PipelineState* pso,
+            const RenderPassInfo* renderpass_info,
+            PipelineTelemetrySource source,
+            uint32_t commandListId
+        ) const;
+        HRESULT PresentWithTelemetry(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags) const;
 
 		void predraw(CommandList cmd);
 		void predispatch(CommandList cmd);

@@ -7,9 +7,74 @@
 #include <cstring>
 #include <algorithm>
 #include <functional>
+#include <atomic>
+#include <cstdint>
 
 namespace wi::graphics
 {
+    enum class PipelineTelemetryKind : uint8_t
+    {
+        DescriptorDeferred,
+        CreateStart,
+        CreateEnd,
+        CacheHit,
+        CachePromote,
+        Present
+    };
+
+    enum class PipelineTelemetrySource : uint8_t
+    {
+        Deferred,
+        Jit,
+        Prewarm,
+        PersistentLibrary,
+        CachedBlob,
+        MemoryWorker,
+        MemoryGlobal,
+        RenderLoop,
+        ShaderCreate,
+        Raytracing
+    };
+
+    enum class PipelineTelemetryBackend : uint8_t
+    {
+        Unknown,
+        D3D12,
+        Vulkan
+    };
+
+    struct PipelineTelemetryEvent
+    {
+        PipelineTelemetryKind kind = PipelineTelemetryKind::DescriptorDeferred;
+        PipelineTelemetrySource source = PipelineTelemetrySource::Deferred;
+        PipelineTelemetryBackend backend = PipelineTelemetryBackend::Unknown;
+        uint64_t attemptId = 0;
+        uint64_t pipelineId = 0;
+        uint64_t descriptorHash = 0;
+        uint64_t rootSignatureHash = 0;
+        uint64_t shaderHashes[16] = {};
+        uint32_t shaderCount = 0;
+        uint64_t renderpassHash = 0;
+        uint32_t renderTargetCount = 0;
+        uint32_t renderTargetFormats[8] = {};
+        uint32_t depthStencilFormat = 0;
+        uint32_t sampleCount = 0;
+        uint64_t startNs = 0;
+        uint64_t endNs = 0;
+        uint32_t adapterLuidHigh = 0;
+        uint32_t adapterLuidLow = 0;
+        uint32_t vendorId = 0;
+        uint32_t deviceId = 0;
+        uint32_t commandListId = 0;
+        uint64_t workerThreadId = 0;
+        uint64_t frameIndex = 0;
+        int64_t resultCode = 0;
+        uint32_t nativeApiCalls = 0;
+        bool hasResult = false;
+        bool success = false;
+    };
+
+    using PipelineTelemetryObserver = void(*)(const PipelineTelemetryEvent&, void*);
 	// CommandList can be used to record graphics commands from a CPU thread
 	//	Use GraphicsDevice::BeginCommandList() to start a command list
 	//	Use GraphicsDevice::SubmitCommandLists() to give all started command lists to the GPU for execution
@@ -85,6 +150,35 @@ namespace wi::graphics
 		AdapterType adapterType = AdapterType::Other;
 
 	public:
+        static void SetPipelineTelemetryObserver(PipelineTelemetryObserver observer, void* context)
+        {
+            if (observer == nullptr)
+            {
+                telemetryObserver_.store(nullptr, std::memory_order_release);
+                telemetryContext_.store(nullptr, std::memory_order_release);
+                return;
+            }
+            telemetryContext_.store(context, std::memory_order_release);
+            telemetryObserver_.store(observer, std::memory_order_release);
+        }
+
+        static bool IsPipelineTelemetryEnabled()
+        {
+            return telemetryObserver_.load(std::memory_order_acquire) != nullptr;
+        }
+
+        static void EmitPipelineTelemetryEvent(const PipelineTelemetryEvent& event)
+        {
+            const auto observer = telemetryObserver_.load(std::memory_order_acquire);
+            if (observer != nullptr)
+            {
+                observer(event, telemetryContext_.load(std::memory_order_acquire));
+            }
+        }
+
+        inline static std::atomic<PipelineTelemetryObserver> telemetryObserver_{nullptr};
+        inline static std::atomic<void*> telemetryContext_{nullptr};
+
 		virtual ~GraphicsDevice() = default;
 
 		// Create a SwapChain. If the SwapChain is to be recreated, the window handle can be nullptr.
